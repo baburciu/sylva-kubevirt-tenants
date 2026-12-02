@@ -96,5 +96,31 @@ spec:
     # from anywhere: LoadBalancer traffic is SNATed to a hosting node IP, even from pods
     - ports:
         {{- $netpol.ingress_allowed_ports | default $.Values.ingress_allowed_ports | toYaml | nindent 8 }}
+{{- with $.Values.os_image_server.address }}
+---
+# the CDI importer pods download the Sylva OS images of the VM root disks from the os-image-server of the management
+# cluster (its address may be in the nodes_cidrs denied by capk-tenant-egress)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: capk-tenant-os-images
+  namespace: {{ $ns }}
+  labels:
+    {{- $labels | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  podSelector:
+    matchLabels:
+      cdi.kubevirt.io: importer
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: {{ . }}/32
+      ports:
+        - protocol: TCP
+          port: {{ $.Values.os_image_server.port }}
+{{- end }}
 {{- end }}
 {{- end }}

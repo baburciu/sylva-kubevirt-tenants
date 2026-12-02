@@ -44,6 +44,12 @@ allowed_priority_classes: []
 # Deny egress to 169.254.169.254, which would expose the hosting node identity (OpenStack)
 deny_metadata_service: false
 
+# os-image-server of the management cluster (set by sylva-units): the CDI importer pods of the tenants may download from
+# it the Sylva OS images of the VM root disks, even when its address is in nodes_cidrs; no address means no such egress
+os_image_server:
+  address: ""  # IPv4 address
+  port: 443
+
 # Creates a per-tenant IPAddressPool and L2Advertisement; disable when another load balancer
 # (e.g. kube-vip) exposes the tenant addresses
 metallb:

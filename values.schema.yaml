@@ -116,6 +116,17 @@ properties:
   deny_metadata_service:
     description: deny egress to the cloud metadata service 169.254.169.254/32
     type: boolean
+  os_image_server:
+    description: os-image-server of the management cluster, reachable by the CDI importer pods of the tenants
+    type: object
+    additionalProperties: false
+    properties:
+      address:
+        description: IPv4 address of the os-image-server (empty means not reachable)
+        type: string
+      port:
+        description: TCP port of the os-image-server
+        type: integer
   metallb:
     type: object
     additionalProperties: false

@@ -223,6 +223,7 @@ values of the hosting workload cluster; the keys it does not set keep the chart 
 | `nodes_cidrs` | node network of this cluster, denied to the tenant VMs except its API port 6443 | not set: give it in `units.kubevirt-tenants.helmrelease_spec.values.nodes_cidrs` (on CAPO, the subnet in the OpenStackCluster status) |
 | `allowed_priority_classes` | priority classes the tenant VMs may use; others could preempt hosting workloads | |
 | `deny_metadata_service` | denies `169.254.169.254` to the tenant VMs, which would expose the hosting node identity | true on CAPO |
+| `os_image_server.address`, `os_image_server.port` | os-image-server of the management cluster: the CDI importer pods of the tenant namespaces may reach it (even when it is in `nodes_cidrs`), to import the Sylva OS images of the VM root disks; no address means no such egress | the address and scheme (443 for https, 80 for http) of the os-image-server of the management cluster, when it runs |
 | `metallb.enabled`, `metallb.namespace`, `metallb.node_selectors` | per-tenant MetalLB IPAddressPool and L2Advertisement for the tenant `addresses`, advertised from the selected nodes; disabled when kube-vip serves them | enabled when MetalLB is the load balancer of the cluster (not on kubeadm, where kube-vip is), advertised from the control plane nodes |
 
 Set `nodes_cidrs`: sylva-units does not, and without it the tenant VMs can reach the nodes of the hosting workload
