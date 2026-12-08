@@ -12,43 +12,98 @@ tenants: {}
   #     - 192.0.2.16/29
   #     - 192.0.2.30
   #   resource_quota: {}  # ResourceQuota spec.hard
-  #   network_policy:
-  #     enabled: true
-  #     egress_denied_cidrs: []  # added to the default denied CIDRs
-  #     ingress_allowed_ports: []  # replaces the top-level ingress_allowed_ports for this tenant
+  #   network_policy: {}  # merged over the top-level network_policy for this tenant (same keys)
 
-# API server address (IP or DNS name, e.g. the VIP) of this cluster, for the tenant kubeconfigs (set by
-# sylva-units): must be reachable from the management cluster and from the tenant cluster nodes
+# API server IPv4 address of the hosting cluster, for the tenant kubeconfigs
 api_server_address: ""
 
-# Ports of the tenant VMs allowed from anywhere: the VIP ports (API, RKE2 supervisor, ingress) and the
-# NodePort range (TCP and UDP), targeted by the kubevirt-ccm LoadBalancer Services
-ingress_allowed_ports:
-  - {protocol: TCP, port: 6443}
-  - {protocol: TCP, port: 9345}
-  - {protocol: TCP, port: 80}
-  - {protocol: TCP, port: 443}
-  - {protocol: TCP, port: 30000, endPort: 32767}
-  - {protocol: UDP, port: 30000, endPort: 32767}
+# NetworkPolicies of each tenant namespace (tenants.<tenant>.network_policy) is merged over this one, per tenant.
+# All pods of a tenant namespace (including VMs, CDI importers) are isolated by the NetworkPolicy/capk-tenant-isolation,
+# which allows ingress from the same namespace only, and egress to the same namespace and to anywhere outside
+# egress_denied_cidrs. Each rule of egress_rules and ingress_rules then allows more, as a NetworkPolicy named
+# capk-tenant-<egress|ingress>-<rule name>.
+network_policy:
+  enabled: true
 
-# Pod CIDRs of the hosting cluster, denied to tenant VMs (IPv6 entries are ignored)
-pods_cidrs: []
+  # Egress to anywhere is allowed, except to these named CIDR sets, each with:
+  #   enabled: false     # the set is not denied (default: true)
+  #   cidrs: []          # IPv4 CIDRs, as the cidrs of a rule (templates, a single IP is a /32, IPv6 and empty ignored)
+  egress_denied_cidrs:
+    # pod CIDRs of the hosting cluster (other tenants and hosting workloads)
+    hosting_pods:
+      cidrs: []
+    # node network of the hosting cluster (its API VIP is allowed by egress_rules.hosting_api)
+    hosting_nodes:
+      cidrs: []
+    # the cloud metadata service, it would expose the hosting node identity
+    metadata_service:
+      cidrs: [169.254.169.254/32]
 
-# Node network CIDRs of the hosting cluster, denied to tenant VMs except on TCP 6443, the hosting API
-# (IPv6 entries are ignored)
-nodes_cidrs: []
+  # A rule has the fields of a NetworkPolicy rule, plus 'cidrs' and 'enabled':
+  #   enabled: false     # the rule is not rendered (default: true)
+  #   podSelector: {}    # LabelSelector of the pods of the tenant namespace the rule applies to (default: all)
+  #   to: [] / from: []  # NetworkPolicyPeer list of the remote side (in egress_rules / ingress_rules)
+  #   cidrs: []          # IPv4 CIDRs of the remote side, added to to/from as ipBlock peers; entries can be templates
+  #                      # (e.g. '{{ .Values.api_server_address }}'), a single IP is a /32, IPv6 and empty ignored
+  #   ports: []          # NetworkPolicyPort list (protocol: TCP by default); none means all ports
+  # Without to/from nor cidrs, the remote side is anywhere.
+  egress_rules:
+    # CoreDNS of the hosting cluster
+    dns:
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {port: 53}
+    # API of the hosting cluster at its VIP, for the kubevirt-ccm and the CSI driver of the tenant clusters
+    hosting_api:
+      cidrs:
+        - '{{ .Values.api_server_address }}'
+      ports:
+        - {port: 6443}
+    # os-image-server address, from which the CDI importer pods import the Sylva OS images of the VM root disks
+    os_images:
+      podSelector:
+        matchLabels:
+          cdi.kubevirt.io: importer
+      cidrs: []
+      ports:
+        - {port: 443}
 
-# Priority classes the tenant VMs may use, besides none: the others could preempt hosting workloads
-allowed_priority_classes: []
-
-# Deny egress to 169.254.169.254, which would expose the hosting node identity (OpenStack)
-deny_metadata_service: false
-
-# os-image-server of the management cluster (set by sylva-units): the CDI importer pods of the tenants may download from
-# it the Sylva OS images of the VM root disks, even when its address is in nodes_cidrs; no address means no such egress
-os_image_server:
-  address: ""  # IPv4 address
-  port: 443
+  # Ingress from anywhere (no from), client traffic towards tenant reaches hosting cluster LoadBalancer svc
+  # and is always SNATed to a hosting node IP
+  ingress_rules:
+    # the cluster VIP for K8s API and RKE2 supervisor
+    cluster_vip:
+      ports:
+        - {port: 6443}
+        - {port: 9345}
+    # the ingress controller of the tenant cluster
+    ingress:
+      ports:
+        - {port: 80}
+        - {port: 443}
+    # the NodePorts, targeted by the kubevirt-ccm LoadBalancer Services
+    nodeports:
+      ports:
+        - {port: 30000, endPort: 32767}
+        - {protocol: UDP, port: 30000, endPort: 32767}
+    # SSH ('virtctl ssh', a port-forward) only from virt-api
+    virtctl_ssh:
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kubevirt
+          podSelector:
+            matchLabels:
+              kubevirt.io: virt-api
+      ports:
+        - {port: 22}
 
 # Creates a per-tenant IPAddressPool and L2Advertisement; disable when another load balancer
 # (e.g. kube-vip) exposes the tenant addresses

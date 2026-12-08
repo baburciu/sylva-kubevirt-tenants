@@ -8,11 +8,7 @@ stops their allocation for LoadBalancer Services.
 {{- $ns := $tenant_def.namespace | default $tenant }}
 {{- $labels := tuple $ $tenant | include "kubevirt-tenants.labels" }}
 {{- /* the tenant addresses as CIDRs, single IPs as /32 (the values schema checks their format) */}}
-{{- $cidrs := list }}
-{{- range $tenant_def.addresses }}
-{{- $cidrs = append $cidrs (contains "/" . | ternary . (printf "%s/32" .)) }}
-{{- end }}
-{{- $cidrs = $cidrs | uniq }}
+{{- $cidrs := tuple $ $tenant_def.addresses | include "kubevirt-tenants.ipv4-cidrs" | fromJsonArray }}
 {{- $listed := $tenant_def.addresses | join ", " }}
 {{- $pool := printf "kubevirt-tenant-%s" $tenant }}
 {{- if $.Values.metallb.enabled }}

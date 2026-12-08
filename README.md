@@ -3,56 +3,45 @@
 Prepares a KubeVirt (hosting workload) cluster for the CAPK workload clusters it runs. Deployed by the
 `kubevirt-tenants` unit of sylva-units, from `kubevirt_tenants`.
 
-For each tenant, that is for each CAPK cluster hosted here, a namespace holding the VMs of that cluster:
+Each tenant, that is each CAPK cluster hosted here, gets a namespace holding its VMs, with:
 
 | Resource | Purpose |
 |---|---|
 | Namespace (privileged) | holds the tenant VMs (virt-launcher pods) |
-| ServiceAccount `capk-tenant` + token Secret, Role, PV reader ClusterRoleBinding | scoped credentials used by CAPK, the KubeVirt CSI driver and CCM of the tenant clusters, and by the tenant owner (`virtctl ssh`) |
-| Secret `capk-tenant-api` | the API server URL of this cluster (`https://<api_server_address>:6443`), which with the token Secret is all a tenant kubeconfig needs |
+| ServiceAccount `capk-tenant` + token Secret, Role, PV reader ClusterRoleBinding | the credentials of the tenant cluster: for CAPK, its KubeVirt CCM and CSI driver, and the tenant owner (`virtctl ssh`) |
+| Secret `capk-tenant-api` | the API server URL of this cluster, which a kubeconfig needs besides the token Secret |
 | ResourceQuota (optional) | caps the tenant resources |
-| NetworkPolicies | isolate the tenant VMs from the hosting pod network and other tenants |
+| NetworkPolicies | isolate the tenant VMs from the hosting cluster and the other tenants |
 | MetalLB IPAddressPool + L2Advertisement (MetalLB only) | serve the tenant `addresses`, for the tenant namespace only |
-| ValidatingAdmissionPolicy | confines the Services of the tenant namespace to the tenant `addresses`, without NodePorts |
-| ValidatingAdmissionPolicy (VMs) | denies tenant VMs with tolerations or priority classes (beyond `allowed_priority_classes`), and migrations that set more than the VMI name |
-| MutatingAdmissionPolicy (Kubernetes 1.36 or later) | sets `allocateLoadBalancerNodePorts: false` on the tenant LoadBalancer Services (MetalLB and kube-vip don't need NodePorts) |
+| admission policies `kubevirt-tenant-<tenant>-services` and `-no-node-ports` (mutating, Kubernetes 1.36 or later) | confine the tenant Services to the tenant `addresses`, without NodePorts |
+| admission policy `kubevirt-tenant-<tenant>-vms` | no tolerations on the tenant VMs, and migrations that only name their VMI |
+| admission policy `kubevirt-tenant-<tenant>-pods` | no priority above 0 for the pods of the tenant namespace, which could preempt hosting workloads |
+
+The tenant credentials are copied into the tenant cluster, where any of its administrators can use them directly: the NetworkPolicies and admission policies bound what they allow, whatever sylva-capi-cluster exposes.
 
 ## How the kubeconfig of a tenant cluster is built
 
-The cluster of a tenant needs a kubeconfig of the hosting workload cluster, with the `capk-tenant` credentials: CAPK uses it to create the VMs, the KubeVirt CCM and CSI driver to create Services and disks. It is built in the management cluster with ESO: none is made or copied by hand, and none can be given.
-
 Three clusters are involved:
 
-- the **management cluster**, where CAPK and External Secrets run;
-- the **hosting workload cluster**, a workload cluster of that management cluster, which runs KubeVirt and the VMs;
-- the **tenant cluster**, the CAPK cluster whose nodes are these VMs: another workload cluster of that  management cluster.
+- the **management cluster**, where CAPK and External Secrets (ESO) run, and the sylva-units of the two others, each
+  in the namespace of its cluster;
+- the **hosting workload cluster**, which runs KubeVirt and the VMs;
+- the **tenant cluster**, the CAPK workload cluster whose nodes are these VMs.
 
-The sylva-units of the hosting workload cluster and of the tenant cluster both run in the management cluster,
-each in the namespace of its cluster.
+The tenant cluster needs a kubeconfig of the hosting workload cluster with the `capk-tenant` credentials: CAPK uses it to create the VMs, the KubeVirt CCM and CSI driver to create Services and disks. ESO builds it in the management cluster: none is made or copied by hand, and none can be given.
 
-The same chart is released twice from the `kubevirt_tenants` of the hosting workload cluster, by two units of
-its sylva-units (which runs in the management cluster): **release ①** (green) is applied *remotely* to the hosting
-workload cluster, **release ②** (blue) *locally* in the management cluster. The unit ③ (orange) belongs to the
-tenant cluster and does not use this chart.
+A tenant has two namespaces:
 
-A tenant serves exactly **one** CAPK cluster, and has two namespaces:
+- `namespace` (default: the tenant name), in the **hosting workload cluster**, holds the VMs. The owner of the hosting
+  workload cluster chooses it, and it never changes: a namespace cannot be renamed, and deleting it deletes the VMs;
+- `management_namespace` (default: `namespace`), in the **management cluster**, is where the sylva-units of the tenant
+  cluster runs (see [Tenant clusters declared with a SylvaWorkloadCluster](#tenant-clusters-declared-with-a-sylvaworkloadcluster)),
+  and the only namespace that can use the tenant credentials.
 
-- its namespace in the **hosting workload cluster** (`namespace`, default: the tenant name), holding the VMs. The
-  owner of the hosting workload cluster chooses it, and it never changes: a namespace cannot be renamed, and deleting
-  it deletes the VMs;
-- the namespace of its CAPK cluster in the **management cluster** (`management_namespace`, default: the tenant
-  namespace), where the sylva-units of that cluster runs. It is set by the way the cluster is deployed (see
-  [Tenant clusters declared with a SylvaWorkloadCluster](#tenant-clusters-declared-with-a-sylvaworkloadcluster)), and
-  it is the only namespace that can use the tenant credentials.
+A management cluster namespace holds a single workload cluster, so a tenant serves exactly **one** CAPK cluster.
+Several clusters, for example the dev and prod clusters of a team, are several tenants, each with its own credentials, quota and NetworkPolicies: as the tenant kubeconfig is copied into the tenant cluster, it must not reach the VMs of another one.
 
-A management cluster namespace holds a single workload cluster (sylva-units names its objects after its units), so
-a tenant serves a single CAPK cluster. Several clusters, for example the dev and prod clusters of a team, are several
-tenants: each has its own credentials, quota and NetworkPolicies, so a cluster cannot reach or manage the VMs of
-another one (the tenant kubeconfig is copied into the tenant cluster, for its CCM and CSI driver).
-
-In this example, the hosting workload cluster is `wkld-cluster-hosting-kubevirt` and its tenant `tenant-a`, for the
-CAPK cluster `cluster-a` of the SylvaWorkloadCluster `cluster-a` of the workload team `team-a`, whose sylva-units runs
-in the management cluster namespace `swct-team-a--cluster-a`. Colors show who creates each object:
+In this example, the hosting workload cluster is `wkld-cluster-hosting-kubevirt` and its tenant `tenant-a`, for the CAPK cluster `cluster-a` of the SylvaWorkloadCluster `cluster-a` of the workload team `team-a`, whose sylva-units runs in the management cluster namespace `swct-team-a--cluster-a`. Colors show who creates each object:
 
 ```mermaid
 flowchart LR
@@ -119,33 +108,28 @@ flowchart LR
 | 🟪 purple | External Secrets, from the ExternalSecret ③ and the ClusterSecretStore ② |
 | ⬜ grey, dashed | other components (sylva-units, CAPK, the tenant cluster units) |
 
-Thick arrows are made by Helm or sylva-units; thin ones at run time by External Secrets, CAPK and the tenant
+Thick arrows are made by Helm or sylva-units and thin ones at run time by External Secrets, CAPK and the tenant
 cluster units.
 
-| Step | Unit | Runs in | What it creates |
-|---|---|---|---|
-| 1 | `kubevirt-tenants` (of the hosting workload cluster) | hosting workload cluster | the tenant namespace, with the `capk-tenant` ServiceAccount and the Secrets `capk-tenant-token` and `capk-tenant-api` |
-| 2 | `kubevirt-tenants-credentials` (of the hosting workload cluster) | management cluster | one ClusterSecretStore per tenant, `capk.<hosting workload cluster>.<management namespace of the tenant cluster>` |
-| 3 | `capk-hosting-credentials` (of the tenant cluster) | management cluster, namespace of the tenant cluster | an ExternalSecret, from which ESO builds the Secret `<tenant cluster>-capk-infra` |
+**① `kubevirt-tenants` unit: the credentials, in the hosting workload cluster.** A kubeconfig needs an API server
+URL, a CA, a token and a namespace. The chart creates `capk-tenant-token` empty, of type
+`kubernetes.io/service-account-token` and annotated with the `capk-tenant` ServiceAccount: the Kubernetes control
+plane fills it with a token of that ServiceAccount, the cluster CA and the namespace (see [Notes](#notes)).
+`capk-tenant-api` adds the URL, from `api_server_address` (the VIP of the hosting workload cluster).
 
-Steps 1 and 2 are two releases of this chart, made from the same `kubevirt_tenants` of the hosting workload cluster: the first one with `tenants`, the second one with `credentials_stores` only (see [Values](#values)).
+**② `kubevirt-tenants-credentials` unit: the offer, in the management cluster.** The same chart, released with
+`credentials_stores` only, creates one ClusterSecretStore per tenant, `capk.<hosting workload cluster>.<management_namespace>`.
+It tells ESO how to reach the hosting workload cluster (with its CAPI Secret `<hosting workload cluster>-kubeconfig`), what it may read there (the Secrets of the tenant namespace only, no more than `capk-tenant` can read itself) and who may ask (the `management_namespace` only). It reads nothing by itself. It is named after the namespace allowed to use it, so that the tenant cluster finds it knowing only its own namespace and `cluster.capk.hosting_cluster`.
 
-**Step 1: the credentials, in the hosting workload cluster.** A kubeconfig needs an API server URL, a CA, a token and a namespace.
-
-- `capk-tenant-token` gives the last three. The chart creates it empty, with the type
-  `kubernetes.io/service-account-token` and an annotation naming the `capk-tenant` ServiceAccount; the Kubernetes control plane then writes in it a token of that ServiceAccount, the cluster CA and the namespace (see the note below).
-- `capk-tenant-api` gives the URL (from `api_server_address`, which sylva-units sets to the VIP of the hosting workload cluster), as Kubernetes does not put it in the token Secret.
-
-**Step 2: the offer, in the management cluster.** A ClusterSecretStore is configuration for ESO, which runs in the management cluster. It tells ESO how to reach the hosting workload cluster (with the kubeconfig of that cluster, which the management cluster already has: Secret `<hosting workload cluster>-kubeconfig`), what it may read there (the Secrets of the tenant namespace only, so no more than `capk-tenant` can read itself) and who may ask (only the `management_namespace` of the tenant). It reads nothing by itself. It is named after the namespace allowed to use it, so that the tenant cluster can find it without knowing the tenant namespace.
-
-**Step 3: the kubeconfig, in the management cluster.** A tenant cluster names its hosting workload cluster in `cluster.capk.hosting_cluster`. Its `capk-hosting-credentials` unit creates an ExternalSecret that refers to the store `capk.<hosting workload cluster>.<its own namespace>`. ESO checks that the store accepts this namespace, reads the two Secrets of step 1 in the hosting workload cluster, fills a kubeconfig with them and writes it in the Secret `<tenant cluster>-capk-infra`, in the namespace of the tenant cluster. ESO reads again every hour: the Secret follows a new token. CAPK reads that Secret; the `capk-cluster-vip`, `kubevirt-ccm` and
-`kubevirt-csi-driver` units of the tenant cluster take the kubeconfig from it.
-
-So the tenant of a tenant cluster is given by where that cluster is declared: the tenant `tenant-a` serves the CAPK cluster of the management cluster namespace `swct-team-a--cluster-a` (the only one there), and a cluster declared elsewhere finds no store, or is refused by it. Two tenants of a hosting workload cluster cannot have the same `management_namespace` (sylva-units fails), and two hosting workload clusters cannot have the same name.
+**③ `capk-hosting-credentials` unit of the tenant cluster: the kubeconfig, in the management cluster.** It creates an ExternalSecret referring to the store `capk.<cluster.capk.hosting_cluster>.<its own namespace>`. ESO checks that the store accepts this namespace, reads the two Secrets of ① and writes a kubeconfig in the Secret
+`<tenant cluster>-capk-infra`, again every hour, so that it follows a new token. A cluster declared in another
+namespace finds no store, or is refused by it. Two tenants of a hosting workload cluster cannot have the same
+`management_namespace` (sylva-units fails), and two hosting workload clusters cannot have the same name.
 
 ### Who uses the `<cluster>-capk-infra` Secret
 
-The Secret built in step 3 (keys `kubeconfig` and `INFRA_CLUSTER_NAMESPACE`) stays in the management cluster. Five consumers use it, all to reach the hosting workload cluster with the credentials of the tenant:
+The Secret (keys `kubeconfig` and `INFRA_CLUSTER_NAMESPACE`) stays in the management cluster. Its five consumers use
+it to reach the tenant namespace of the hosting workload cluster:
 
 | Consumer | Runs in | Reads the Secret through | Uses the hosting cluster for |
 |---|---|---|---|
@@ -155,9 +139,11 @@ The Secret built in step 3 (keys `kubeconfig` and `INFRA_CLUSTER_NAMESPACE`) sta
 | `kubevirt-ccm` | tenant cluster | Secret `infra-cluster-credentials` of the `kubevirt-ccm` namespace, rendered by Flux (`postBuild.substituteFrom`) | a LoadBalancer Service for each LoadBalancer Service of the tenant cluster |
 | KubeVirt CSI driver (controller) | tenant cluster | Secret `infra-cluster-credentials` of the `kubevirt-csi-driver` namespace, rendered the same way | DataVolumes for the PersistentVolumeClaims of the tenant cluster, hotplugged into its VMs |
 
-All of them work in the tenant namespace of the hosting cluster: CAPK and the hook take it from the kubeconfig context, and the units of `capk-cluster-vip`, `kubevirt-ccm` and the CSI driver substitute the `INFRA_CLUSTER_NAMESPACE` key of the Secret (the `metadata.namespace` of the VIP Service, the `namespace` of the `kubevirt-ccm` cloud-config, the `infraClusterNamespace` of the CSI driver `driver-config`). The kubeconfig is a single line of JSON, as a substituted variable cannot hold several lines. As it is copied into the tenant cluster, any administrator of that cluster can read it: this is why a tenant serves a single cluster.
+CAPK and the hook take the namespace from the kubeconfig context, the `capk-cluster-vip`, `kubevirt-ccm` and CSI
+driver units substitute `INFRA_CLUSTER_NAMESPACE` (the `metadata.namespace` of the VIP Service, the `namespace` of the `kubevirt-ccm` cloud-config, the `infraClusterNamespace` of the CSI driver `driver-config`). The kubeconfig is a single line of JSON, as a substituted variable cannot hold several lines.
 
-The hosting workload cluster is what CAPK and the KubeVirt CSI driver call the *infra cluster*, hence the names `infraClusterSecretRef`, `infra-cluster-credentials`, `--infra-cluster-kubeconfig` and the `INFRA_CLUSTER_*` variables of the units.
+CAPK and the KubeVirt CSI driver call the hosting workload cluster the *infra cluster*, hence `infraClusterSecretRef`,
+`infra-cluster-credentials`, `--infra-cluster-kubeconfig` and the `INFRA_CLUSTER_*` variables of the units.
 
 ### Tenant clusters declared with a SylvaWorkloadCluster
 
@@ -169,13 +155,10 @@ depends on how that cluster is deployed:
 | `apply-workload-cluster.sh environment-values/<dir>` | `<dir>`, the name of the environment values directory |
 | SylvaWorkloadCluster `<name>` of the workload team `<team>` | `swct-<team>--<name>`: workload-team-defs creates the team namespace `swct-<team>`, which holds the SylvaWorkloadCluster, and the workload-cluster-operator creates `<team namespace>--<SylvaWorkloadCluster name>` for its sylva-units |
 
-`<team>` is the team name of workload-team-defs (the key of its `teams`; with a workload teams repository, the name
-of the team ConfigMap). The operator uses an existing namespace instead when one is labelled for that
+`<team>` is the team name of workload-team-defs (the key of its `teams`, with a workload teams repository, the name of the team ConfigMap). The operator uses an existing namespace instead when one is labelled for that
 SylvaWorkloadCluster (adoption of an existing cluster): set `management_namespace` to that one.
 
-Both names are known when the cluster is planned, and the tenant is declared on the hosting workload cluster first,
-as an OpenStack project is created before the clusters deployed in it: its namespace, quota and `addresses` (on
-CAPO, changing them rolls the hosting nodes) are decided by the owner of the hosting workload cluster. For example:
+Both names are known when the cluster is planned, and the tenant is declared on the hosting workload cluster first, as an OpenStack project is created before the clusters deployed in it: its namespace, quota and `addresses` (on CAPO, changing them rolls the hosting nodes) are decided by the owner of the hosting workload cluster. For example:
 
 ```yaml
 # values of the hosting workload cluster
@@ -198,38 +181,100 @@ that fills it.
 
 On OpenStack, the tenant `addresses` are not reserved by Sylva: reserve them in Neutron beforehand (for example with unattached ports), so that OpenStack does not give them to other VMs.
 
+## Removing a tenant
+
+Delete the tenant cluster first: CAPK and its pre-delete hook need the tenant credentials to delete the VMs, disks and Services.
+
+Removing a tenant from `tenants`, or uninstalling the release, then removes what grants access, and keeps
+(`helm.sh/resource-policy: keep`) what holds data or confines the namespace:
+
+| Resource | On removal | Why |
+|---|---|---|
+| the tenant namespace | kept | deleting it deletes the VMs and disks: a wrong edit of `tenants` or an uninstall must not destroy a running cluster |
+| NetworkPolicy `capk-tenant-isolation`, admission policies `kubevirt-tenant-<tenant>-*` and their bindings | kept | VMs left in the namespace stay confined as long as it exists |
+| ServiceAccount, token Secret, Role, RoleBinding, PV reader ClusterRoleBinding | removed | the tenant loses its access to the hosting cluster at once |
+| the rule NetworkPolicies `capk-tenant-<egress\|ingress>-<rule>` | removed | they only open traffic: without them the namespace is more isolated |
+| IPAddressPool, L2Advertisement, ResourceQuota | removed | the tenant addresses are freed, nothing can be created without the credentials |
+
+Helm never deletes the kept resources. Once the tenant is gone for good, delete them by hand:
+
+```shell
+kubectl delete namespace <namespace>
+kubectl delete -l sylva.org/kubevirt-tenant=<tenant> \
+  validatingadmissionpolicies,validatingadmissionpolicybindings,mutatingadmissionpolicies,mutatingadmissionpolicybindings
+```
+
+The same goes for a kept resource renamed by a chart upgrade: the old one stays until deleted by hand.
+
 ## Values
 
-The chart is released twice, with two disjoint sets of values (setting both fails): see `values.yaml` and
-`values.schema.yaml` for the defaults and formats. sylva-units builds both from `kubevirt_tenants` and other
-values of the hosting workload cluster; the keys it does not set keep the chart defaults, and can be changed in
-`units.kubevirt-tenants.helmrelease_spec.values`.
+The chart is released twice, with two disjoint sets of values (setting both fails) and sylva-units builds both from `kubevirt_tenants` and other values of the hosting workload cluster.
 
 ### Release on the hosting workload cluster (`kubevirt-tenants` unit)
 
 | Key | Purpose | Set by sylva-units from |
 |---|---|---|
-| `tenants.<tenant>` | one tenant, that is one CAPK cluster hosted here; the name (40 characters at most) is the default of `namespace` | `kubevirt_tenants` |
+| `tenants.<tenant>` | one tenant, that is one CAPK cluster hosted here, with the name (40 chars at most) is the default of `namespace` | `kubevirt_tenants` |
 | `tenants.<tenant>.namespace` | namespace of the tenant VMs in this cluster (default: the tenant name) | |
 | `tenants.<tenant>.management_namespace` | management cluster namespace of the tenant cluster (default: `namespace`); unused by this release, accepted so that the same `kubevirt_tenants` feeds both releases | |
-| `tenants.<tenant>.addresses` | required: the IPs the Services of the tenant may use, the cluster VIP and its LoadBalancer IPs (IPv4 addresses or CIDRs of /28 at most); enforced by the Service admission policy, served by MetalLB when enabled | |
+| `tenants.<tenant>.addresses` | required: the IPs the Services of the tenant may use, the cluster VIP and its LoadBalancer IPs (IPv4 addresses or CIDRs of /28 at most), served by MetalLB or kube-vip of hosting cluster | |
 | `tenants.<tenant>.resource_quota` | `spec.hard` of a ResourceQuota of the tenant namespace (none when empty) | |
-| `tenants.<tenant>.network_policy.enabled` | creates the NetworkPolicies of the tenant (default: true) | |
-| `tenants.<tenant>.network_policy.egress_denied_cidrs` | IPv4 CIDRs denied to the tenant VMs, besides `pods_cidrs`, `nodes_cidrs` and the metadata service | |
-| `tenants.<tenant>.network_policy.ingress_allowed_ports` | replaces `ingress_allowed_ports` for this tenant | |
-| `api_server_address` | address of the API server of this cluster, in the Secret `capk-tenant-api` (`https://<address>:6443`): it must be reachable from the management cluster and from the tenant VMs | `cluster_virtual_ip`, or on CAPO the VIP allocated in the Heat stack (`capo-cluster-resources`) |
-| `ingress_allowed_ports` | ports of the tenant VMs open to anyone: API, RKE2 supervisor, ingress and NodePorts (for the kubevirt-ccm Services) | |
-| `pods_cidrs` | pod CIDRs of this cluster, denied to the tenant VMs (other tenants and hosting workloads) | `cluster.cluster_pods_cidrs` |
-| `nodes_cidrs` | node network of this cluster, denied to the tenant VMs except its API port 6443 | not set: give it in `units.kubevirt-tenants.helmrelease_spec.values.nodes_cidrs` (on CAPO, the subnet in the OpenStackCluster status) |
-| `allowed_priority_classes` | priority classes the tenant VMs may use; others could preempt hosting workloads | |
-| `deny_metadata_service` | denies `169.254.169.254` to the tenant VMs, which would expose the hosting node identity | true on CAPO |
-| `os_image_server.address`, `os_image_server.port` | os-image-server of the management cluster: the CDI importer pods of the tenant namespaces may reach it (even when it is in `nodes_cidrs`), to import the Sylva OS images of the VM root disks; no address means no such egress | the address and scheme (443 for https, 80 for http) of the os-image-server of the management cluster, when it runs |
-| `metallb.enabled`, `metallb.namespace`, `metallb.node_selectors` | per-tenant MetalLB IPAddressPool and L2Advertisement for the tenant `addresses`, advertised from the selected nodes; disabled when kube-vip serves them | enabled when MetalLB is the load balancer of the cluster (not on kubeadm, where kube-vip is), advertised from the control plane nodes |
+| `tenants.<tenant>.network_policy` | merged over `network_policy` for this tenant: it can add or disable denied CIDR sets and rules by name, or disable all NetworkPolicies (`enabled: false`) | |
+| `api_server_address` | IPv4 address (the VIP) of the API server of this cluster, in the Secret `capk-tenant-api` (`https://<address>:6443`): it must be reachable from the management cluster and from the tenant VMs | `cluster_virtual_ip`, or on CAPO the VIP allocated in the Heat stack (`capo-cluster-resources`) |
+| `network_policy` | the NetworkPolicies of the tenant namespaces, see below | `egress_denied_cidrs.hosting_pods.cidrs`, `egress_denied_cidrs.metadata_service.enabled` (OpenStack only), `egress_rules.os_images` |
+| `metallb.enabled`, `metallb.namespace`, `metallb.node_selectors` | per-tenant MetalLB IPAddressPool and L2Advertisement for the tenant `addresses`, advertised from the selected nodes, disabled when kube-vip serves them | enabled when MetalLB is the load balancer serving the cluster, advertised from the control plane nodes |
 
-Set `nodes_cidrs`: sylva-units does not, and without it the tenant VMs can reach the nodes of the hosting workload
-cluster on any port, and anything else on their network. `pods_cidrs` only covers the pod network of the hosting
-workload cluster (other tenants and hosting workloads); the pod network of a tenant cluster runs inside its VMs
-(encapsulated between them, as traffic of the tenant namespace) and is not affected.
+#### NetworkPolicies
+
+The NetworkPolicy `capk-tenant-isolation` lets the pods of each tenant namespace (VMs, CDI importers) receive traffic from that namespace only, and send traffic to that namespace and anywhere outside the sets of `egress_denied_cidrs`:
+
+- `hosting_pods`, set by sylva-units: the pod network of the hosting workload cluster (other tenants, hosting workloads);
+- `metadata_service`, `169.254.169.254/32` by default, which sylva-units disables but on OpenStack: it would expose the hosting node identity;
+- `hosting_nodes`, empty by default: set it to the node network of the hosting workload cluster, or the tenant VMs reach its nodes on any port, and anything else on that network.
+
+A set has `cidrs`, the same field as a rule has, and `enabled` (`true` by default).
+
+Each rule of `egress_rules` and `ingress_rules` then allows more, as a NetworkPolicy `capk-tenant-<egress|ingress>-<rule>`. NetworkPolicies add up, so a rule can re-allow a port of a denied CIDR, as `hosting_api` does:
+
+| Rule | Allows |
+|---|---|
+| `egress_rules.dns` | DNS to the CoreDNS of the hosting cluster (`kube-system`) |
+| `egress_rules.hosting_api` | TCP 6443 to the API VIP of the hosting cluster (`api_server_address`, the server of the tenant kubeconfigs), for the kubevirt-ccm and CSI driver of the tenant clusters |
+| `egress_rules.os_images` | the CDI importer pods to the os-image-server of the management cluster |
+| `ingress_rules.cluster_vip` | TCP 6443 and 9345 from anywhere: the cluster VIP (API, RKE2 supervisor) |
+| `ingress_rules.ingress` | TCP 80 and 443 from anywhere: the ingress of the tenant cluster |
+| `ingress_rules.nodeports` | the NodePort range (TCP and UDP) from anywhere, targeted by the kubevirt-ccm LoadBalancer Services |
+| `ingress_rules.virtctl_ssh` | SSH from virt-api only (`virtctl ssh`) |
+
+The ingress rules have no `from`: traffic through the tenant LoadBalancer Services reaches the VMs SNATed to a hosting node IP, so its clients cannot be told apart here.
+
+A rule takes the fields of a NetworkPolicy rule, plus `cidrs` and `enabled`:
+
+| Field | Meaning |
+|---|---|
+| `enabled` | every rule has it, `true` by default: `false` removes the NetworkPolicy of the rule |
+| `podSelector` | LabelSelector of the pods of the tenant namespace the rule applies to (default: all) |
+| `to` (egress) / `from` (ingress) | NetworkPolicyPeer list of the remote side |
+| `cidrs` | IPv4 CIDRs of the remote side, added to `to`/`from` as `ipBlock` peers, each entry can be a template (such as `'{{ .Values.api_server_address }}'`) and a single IP is a `/32` |
+| `ports` | NetworkPolicyPort list, protocol TCP by default. None means all ports |
+
+Without `to`/`from` nor `cidrs`, a rule allows anywhere and a rule given them, all empty, is not rendered, so a `cidrs` left unset never opens to anywhere.
+
+Rules and CIDR sets are dicts, so an override adds one by its name, or disables one with `enabled: false`:
+
+```yaml
+units:
+  kubevirt-tenants:
+    helmrelease_spec:
+      values:
+        network_policy:
+          ingress_rules:
+            nodeports:
+              enabled: false  # no LoadBalancer Services in the tenant clusters
+            node_logs:
+              ports:
+                - port: 25888  # the CI log server of the nodes
+```
 
 ### Release on the management cluster (`kubevirt-tenants-credentials` unit)
 
@@ -240,28 +285,20 @@ workload cluster (other tenants and hosting workloads); the pod network of a ten
 | `credentials_stores.<store>.remote_namespace` | the only namespace of the hosting workload cluster the store reads | the tenant `namespace` |
 | `credentials_stores.<store>.namespaces` | the management cluster namespaces allowed to use the store (ESO `conditions`) | `[<management_namespace>]` |
 
-The store is named after the management cluster namespace allowed to use it, and not after the tenant: the tenant
-cluster only knows its own namespace and `cluster.capk.hosting_cluster`, from which it computes the store name.
-
 ## Possible move to the workload cluster operator
 
 Today the owner of the hosting workload cluster declares each tenant in its `kubevirt_tenants`, including the
-`management_namespace` of the future CAPK cluster, before that cluster can be deployed. For clusters declared with a
-SylvaWorkloadCluster, the workload-cluster-operator (on the management cluster) could do it instead, when a
+`management_namespace` of the future CAPK cluster, before that cluster can be deployed. For clusters declared with a SylvaWorkloadCluster, the workload-cluster-operator (on the management cluster) could do it instead, when a
 SylvaWorkloadCluster names its hosting workload cluster. It already reconciles every SylvaWorkloadCluster and
-creates its namespace `swct-<team>--<cluster>`, and the management cluster already holds an admin kubeconfig of every
-workload cluster (the CAPI `<cluster>-kubeconfig` Secret).
+creates its namespace `swct-<team>--<cluster>`, and the management cluster already holds an admin kubeconfig of every workload cluster (the CAPI `<cluster>-kubeconfig` Secret).
 
 **What would move to the operator:**
 
-- release ① for that tenant: the tenant namespace, ServiceAccount, Role, token, quota, NetworkPolicies and admission
-  policies, for example as a HelmRelease of this chart with a remote `kubeConfig`;
+- release ① for that tenant: the tenant namespace, ServiceAccount, Role, token, quota, NetworkPolicies and admission policies, for example as a HelmRelease of this chart with a remote `kubeConfig`;
 - release ② for that tenant: its ClusterSecretStore, on the management cluster where the operator runs;
 - the deletion of both, once the CAPK cluster and its VMs are gone.
 
 **What it would gain:**
 
 - no `management_namespace` to anticipate: the operator creates that namespace, so it knows it;
-- one tenant per SylvaWorkloadCluster by construction, and no change to the hosting workload cluster values for each
-  new tenant (except for its `addresses` on CAPO).
-
+- one tenant per SylvaWorkloadCluster by construction, and no change to the hosting workload cluster values for each new tenant (except for its `addresses` on CAPO).

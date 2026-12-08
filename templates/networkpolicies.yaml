@@ -1,126 +1,83 @@
 {{- /*
-NetworkPolicies apply after the kube-proxy DNAT: Service traffic is matched on the backend pod IPs,
-hence the explicit allows for the tenant namespace and DNS.
+Per tenant namespace NetworkPolicies: capk-tenant-isolation, then one NetworkPolicy per rule of network_policy.egress_rules and
+network_policy.ingress_rules.
+NetworkPolicies add up, a packet is allowed when any of them allows it.
 */ -}}
-{{- $default_denied := list }}
-{{- range .Values.pods_cidrs }}
-  {{- if and . (not (contains ":" .)) }}{{- $default_denied = append $default_denied . }}{{- end }}
-{{- end }}
-{{- $nodes_cidrs := list }}
-{{- range .Values.nodes_cidrs }}
-  {{- if and . (not (contains ":" .)) }}{{- $nodes_cidrs = append $nodes_cidrs . }}{{- end }}
-{{- end }}
-{{- $default_denied = concat $default_denied $nodes_cidrs }}
-{{- if .Values.deny_metadata_service }}{{- $default_denied = append $default_denied "169.254.169.254/32" }}{{- end }}
 {{- range $tenant, $tenant_def := .Values.tenants }}
-{{- $netpol := $tenant_def.network_policy | default dict }}
-{{- if $netpol | dig "enabled" true }}
+{{- $netpol := mergeOverwrite (deepCopy $.Values.network_policy) (deepCopy ($tenant_def.network_policy | default dict)) }}
+{{- if $netpol.enabled }}
 {{- $ns := $tenant_def.namespace | default $tenant }}
 {{- $labels := tuple $ $tenant | include "kubevirt-tenants.labels" }}
-{{- $except := concat $default_denied ($netpol.egress_denied_cidrs | default list) | uniq }}
+{{- $denied := list }}
+{{- range $netpol.egress_denied_cidrs }}
+  {{- if dig "enabled" true . }}
+    {{- $denied = concat $denied (.cidrs | default list) }}
+  {{- end }}
+{{- end }}
+{{- $denied = tuple $ $denied | include "kubevirt-tenants.ipv4-cidrs" | fromJsonArray }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: capk-tenant-egress
+  name: capk-tenant-isolation
   namespace: {{ $ns }}
   labels:
     {{- $labels | nindent 4 }}
   annotations:
-    # the namespace is kept on tenant removal: so is its isolation
+    # the namespace is kept on tenant removal: so is its isolation (the rules below are removed with the tenant)
     helm.sh/resource-policy: keep
 spec:
   podSelector: {}
-  policyTypes: [Egress]
-  egress:
-    - to:
-        - ipBlock:
-            cidr: 0.0.0.0/0
-            {{- with $except }}
-            except:
-              {{- toYaml . | nindent 14 }}
-            {{- end }}
-    - to:
-        - podSelector: {}
-    {{- with $nodes_cidrs }}
-    # API of the hosting cluster (kubevirt-ccm and CSI driver of the tenant clusters)
-    - to:
-        {{- range . }}
-        - ipBlock:
-            cidr: {{ . }}
-        {{- end }}
-      ports:
-        - protocol: TCP
-          port: 6443
-    {{- end }}
-    # CoreDNS of the hosting cluster: kube-system on Sylva (RKE2 and kubeadm)
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: kube-system
-          podSelector:
-            matchLabels:
-              k8s-app: kube-dns
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: capk-tenant-ingress
-  namespace: {{ $ns }}
-  labels:
-    {{- $labels | nindent 4 }}
-  annotations:
-    helm.sh/resource-policy: keep
-spec:
-  podSelector: {}
-  policyTypes: [Ingress]
+  policyTypes: [Ingress, Egress]
   ingress:
     - from:
         - podSelector: {}
-    # SSH only from virt-api ('virtctl ssh')
-    - from:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: kubevirt
-          podSelector:
-            matchLabels:
-              kubevirt.io: virt-api
-      ports:
-        - port: 22
-          protocol: TCP
-    # from anywhere: LoadBalancer traffic is SNATed to a hosting node IP, even from pods
-    - ports:
-        {{- $netpol.ingress_allowed_ports | default $.Values.ingress_allowed_ports | toYaml | nindent 8 }}
-{{- with $.Values.os_image_server.address }}
+  egress:
+    - to:
+        - podSelector: {}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            {{- with $denied }}
+            except:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
+{{- range $direction := list "egress" "ingress" }}
+{{- $peers_key := eq $direction "egress" | ternary "to" "from" }}
+{{- range $name, $rule := index $netpol (printf "%s_rules" $direction) | default dict }}
+{{- if dig "enabled" true $rule }}
+{{- $peers := $rule | dig $peers_key list }}
+{{- range tuple $ ($rule.cidrs | default list) | include "kubevirt-tenants.ipv4-cidrs" | fromJsonArray }}
+  {{- $peers = append $peers (dict "ipBlock" (dict "cidr" .)) }}
+{{- end }}
+{{- /* a rule restricted to some peers (it has to/from or cidrs) is not rendered when they are all empty: without peers,
+the NetworkPolicy would allow anywhere */}}
+{{- $restricted := or (hasKey $rule $peers_key) (hasKey $rule "cidrs") }}
+{{- if or $peers (not $restricted) }}
 ---
-# the CDI importer pods download the Sylva OS images of the VM root disks from the os-image-server of the management
-# cluster (its address may be in the nodes_cidrs denied by capk-tenant-egress)
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: capk-tenant-os-images
+  name: capk-tenant-{{ $direction }}-{{ $name | replace "_" "-" }}
   namespace: {{ $ns }}
   labels:
     {{- $labels | nindent 4 }}
-  annotations:
-    helm.sh/resource-policy: keep
+{{- $k8s_rule := dict }}
+{{- with $peers }}
+  {{- $_ := set $k8s_rule $peers_key . }}
+{{- end }}
+{{- with $rule.ports }}
+  {{- $ports := list }}
+  {{- range . }}
+    {{- $ports = append $ports (merge (deepCopy .) (dict "protocol" "TCP")) }}
+  {{- end }}
+  {{- $_ := set $k8s_rule "ports" $ports }}
+{{- end }}
 spec:
-  podSelector:
-    matchLabels:
-      cdi.kubevirt.io: importer
-  policyTypes: [Egress]
-  egress:
-    - to:
-        - ipBlock:
-            cidr: {{ . }}/32
-      ports:
-        - protocol: TCP
-          port: {{ $.Values.os_image_server.port }}
+  {{- dict "podSelector" ($rule.podSelector | default dict) "policyTypes" (list ($direction | title)) $direction (list $k8s_rule) | toYaml | nindent 2 }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}

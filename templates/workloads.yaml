@@ -1,0 +1,108 @@
+{{- /*
+What the tenant credentials can make this cluster run, per tenant namespace. The tenant kubeconfig is copied into the
+tenant cluster, so any administrator of that cluster can use it directly: these policies limit what it can write,
+whatever sylva-capi-cluster exposes.
+- kubevirt-tenant-<tenant>-vms: no toleration on the VMs, no steered live migration. Only creations and spec changes
+  are checked: the controllers keep updating status and finalizers.
+- kubevirt-tenant-<tenant>-pods: no priority above 0, the default, for the pods of the tenant namespace: they could
+  preempt hosting workloads or pass them in the scheduling queue. Checked on the pods rather than on what the tenant
+  credentials create, as a priority class can come from a VM or VMI (virt-launcher pods), a DataVolume (CDI importer
+  pods) and so on; and on the resolved spec.priority rather than on the priority class name. Negative priorities,
+  which never preempt, are allowed. A VM with a higher priority class is accepted, but its virt-launcher pod is
+  denied: the VMI events tell why.
+Tolerations can't be checked on the pods: Kubernetes adds default ones (not-ready, unreachable) to every pod.
+*/ -}}
+{{- range $tenant, $tenant_def := .Values.tenants }}
+{{- $ns := $tenant_def.namespace | default $tenant }}
+{{- $labels := tuple $ $tenant | include "kubevirt-tenants.labels" }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kubevirt-tenant-{{ $tenant }}-vms
+  labels:
+    {{- $labels | nindent 4 }}
+  annotations:
+    # the namespace is kept on tenant removal: so is its isolation
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $ns }}
+    resourceRules:
+      - apiGroups: [kubevirt.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [virtualmachines]
+      - apiGroups: [kubevirt.io]
+        apiVersions: ["*"]
+        operations: [CREATE]
+        resources: [virtualmachineinstances, virtualmachineinstancemigrations]
+  matchConditions:
+    - name: new-spec
+      expression: "oldObject == null || object.spec != oldObject.spec"
+  variables:
+    - name: is_migration
+      expression: "request.resource.resource == 'virtualmachineinstancemigrations'"
+    # the VMI spec, also in the template of a VM
+    - name: spec
+      expression: "request.resource.resource == 'virtualmachines' ? object.spec.template.spec : object.spec"
+  validations:
+    - expression: "variables.is_migration || !has(variables.spec.tolerations) || size(variables.spec.tolerations) == 0"
+      message: "VMs of KubeVirt tenant {{ $tenant }} cannot have tolerations"
+    - expression: "!variables.is_migration || object.spec.all(f, f == 'vmiName')"
+      message: "migrations of KubeVirt tenant {{ $tenant }} can only name the VMI to migrate (no addedNodeSelector, sendTo, receive...)"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kubevirt-tenant-{{ $tenant }}-vms
+  labels:
+    {{- $labels | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  policyName: kubevirt-tenant-{{ $tenant }}-vms
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kubevirt-tenant-{{ $tenant }}-pods
+  labels:
+    {{- $labels | nindent 4 }}
+  annotations:
+    # the namespace is kept on tenant removal: so is its isolation
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $ns }}
+    resourceRules:
+      # the priority of a pod is set on creation and immutable
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [pods]
+  validations:
+    - expression: "!has(object.spec.priority) || object.spec.priority <= 0"
+      messageExpression: >-
+        'pods of KubeVirt tenant {{ $tenant }} cannot have a priority above 0 (priority class ' +
+        (has(object.spec.priorityClassName) ? object.spec.priorityClassName : '') + ')'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kubevirt-tenant-{{ $tenant }}-pods
+  labels:
+    {{- $labels | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  policyName: kubevirt-tenant-{{ $tenant }}-pods
+  validationActions: [Deny]
+{{- end }}

@@ -2,6 +2,137 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "kubevirt-tenants chart values",
   "type": "object",
+  "$defs": {
+    "kubevirt-tenants-ports": {
+      "description": "NetworkPolicyPort list (protocol TCP by default). None means all ports",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "port"
+        ],
+        "properties": {
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "TCP",
+              "UDP",
+              "SCTP"
+            ]
+          },
+          "port": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "endPort": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    "kubevirt-tenants-network-policy": {
+      "description": "NetworkPolicies of the tenant namespaces (a default isolation one, then one per rule)",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "egress_denied_cidrs": {
+          "description": "named sets of CIDRs denied to the tenant pods (egress to anywhere else is allowed)",
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "cidrs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "egress_rules": {
+          "description": "named egress rules, each a NetworkPolicy capk-tenant-egress-<name>",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z0-9]([_a-z0-9-]*[a-z0-9])?$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "podSelector": {
+                "type": "object"
+              },
+              "cidrs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "ports": {
+                "$ref": "#/$defs/kubevirt-tenants-ports"
+              },
+              "to": {
+                "description": "NetworkPolicyPeer list of the destinations",
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        "ingress_rules": {
+          "description": "named ingress rules, each a NetworkPolicy capk-tenant-ingress-<name>",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z0-9]([_a-z0-9-]*[a-z0-9])?$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "podSelector": {
+                "type": "object"
+              },
+              "cidrs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "ports": {
+                "$ref": "#/$defs/kubevirt-tenants-ports"
+              },
+              "from": {
+                "description": "NetworkPolicyPeer list of the sources",
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
   "additionalProperties": false,
   "properties": {
     "tenants": {
@@ -49,51 +180,8 @@
               }
             },
             "network_policy": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "enabled": {
-                  "type": "boolean"
-                },
-                "egress_denied_cidrs": {
-                  "description": "IPv4 CIDRs denied to the tenant VMs on top of pods_cidrs and the metadata service",
-                  "type": "array",
-                  "items": {
-                    "type": "string",
-                    "pattern": "^[0-9.]+/[0-9]+$"
-                  }
-                },
-                "ingress_allowed_ports": {
-                  "description": "NetworkPolicyPort list allowed from anywhere to the tenant VMs (default: the top-level ingress_allowed_ports)",
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": [
-                      "port"
-                    ],
-                    "properties": {
-                      "protocol": {
-                        "type": "string",
-                        "enum": [
-                          "TCP",
-                          "UDP",
-                          "SCTP"
-                        ]
-                      },
-                      "port": {
-                        "type": [
-                          "integer",
-                          "string"
-                        ]
-                      },
-                      "endPort": {
-                        "type": "integer"
-                      }
-                    }
-                  }
-                }
-              }
+              "description": "merged over the top-level network_policy for this tenant",
+              "$ref": "#/$defs/kubevirt-tenants-network-policy"
             }
           },
           "required": [
@@ -102,75 +190,8 @@
         }
       }
     },
-    "ingress_allowed_ports": {
-      "description": "NetworkPolicyPort list (otherwise allowed from anywhere to the tenant VMs)",
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "port"
-        ],
-        "properties": {
-          "protocol": {
-            "type": "string",
-            "enum": [
-              "TCP",
-              "UDP",
-              "SCTP"
-            ]
-          },
-          "port": {
-            "type": [
-              "integer",
-              "string"
-            ]
-          },
-          "endPort": {
-            "type": "integer"
-          }
-        }
-      }
-    },
-    "pods_cidrs": {
-      "description": "pod CIDRs of the hosting cluster, denied to the tenant VMs (IPv6 and empty entries are ignored)",
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
-    },
-    "nodes_cidrs": {
-      "description": "node network CIDRs of the hosting cluster, denied to the tenant VMs except on TCP 6443 (IPv6 and empty entries are ignored)",
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
-    },
-    "allowed_priority_classes": {
-      "description": "priority classes the tenant VMs may use (none is always allowed)",
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
-    },
-    "deny_metadata_service": {
-      "description": "deny egress to the cloud metadata service 169.254.169.254/32",
-      "type": "boolean"
-    },
-    "os_image_server": {
-      "description": "os-image-server of the management cluster, reachable by the CDI importer pods of the tenants",
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "address": {
-          "description": "IPv4 address of the os-image-server (empty means not reachable)",
-          "type": "string"
-        },
-        "port": {
-          "description": "TCP port of the os-image-server",
-          "type": "integer"
-        }
-      }
+    "network_policy": {
+      "$ref": "#/$defs/kubevirt-tenants-network-policy"
     },
     "metallb": {
       "type": "object",
@@ -194,7 +215,7 @@
       }
     },
     "api_server_address": {
-      "description": "API server address (IP or DNS name) of this cluster, published to the tenants as https://<address>:6443 (Secret capk-tenant-api)",
+      "description": "API server IPv4 address of the hosting cluster",
       "type": "string"
     },
     "credentials_stores": {
