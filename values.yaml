@@ -48,15 +48,15 @@ network_policy:
   #   ports: []          # NetworkPolicyPort list (protocol: TCP by default); none means all ports
   # Without to/from nor cidrs, the remote side is anywhere.
   egress_rules:
-    # CoreDNS of the hosting cluster
+    # hosting cluster's CoreDNS, labelled k8s-app=kube-dns on RKE2/kubeadm, k8s-app=coredns on ck8s
     dns:
       to:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: kube-system
           podSelector:
-            matchLabels:
-              k8s-app: kube-dns
+            matchExpressions:
+              - {key: k8s-app, operator: In, values: [kube-dns, coredns]}
       ports:
         - {protocol: UDP, port: 53}
         - {port: 53}
